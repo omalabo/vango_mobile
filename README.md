@@ -1,204 +1,67 @@
-# Sabil Al Ilm - Application Mobile (Expo + WebView)
+# VanGo — réservation de trajets et envoi de colis en van
 
-Application mobile embarquant l'app React web dans une WebView native via Expo.
+Application Django 5.2 (interface en portugais du Brésil). Passagers, chauffeurs et administration.
 
-## 📦 Dépendances à installer
-
-Dans le dossier `expo-app/`, exécutez :
+## Démarrage local
 
 ```bash
-npx expo install react-native-webview expo-file-system @react-native-async-storage/async-storage expo-network react-native-safe-area-context
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env              # DEBUG=1, paiements et SMS simulés
+python manage.py migrate          # charge aussi les 5 571 villes IBGE
+python manage.py seed_demo        # comptes + départs de démonstration avec arrêts
+python manage.py runserver
 ```
 
-Ou avec npm :
+Comptes de test créés par `seed_demo` (connexion par nom d'utilisateur **ou** e-mail) :
+
+| Compte | Mot de passe | Rôle |
+|---|---|---|
+| `admin` | `Admin-VanGo-2026!` | superutilisateur, finance + support (`/administracao/`, `/admin/`) |
+| `motorista` | `Motorista-VanGo-2026!` | chauffeur validé : photo, CNH et CRLV (PDF) approuvés, van avec 4 photos |
+| `cliente` | `Cliente-VanGo-2026!` | passager, téléphone vérifié |
+
+Tâche périodique (expiration des réservations, envoi SMS/e-mail, purge GPS) — à lancer chaque minute :
 
 ```bash
-npm install react-native-webview expo-file-system @react-native-async-storage/async-storage expo-network react-native-safe-area-context
+python manage.py tick
 ```
 
-### Liste complète des dépendances (package.json)
+Tests : `python manage.py test ops`
 
-```json
-{
-  "dependencies": {
-    "@react-native-async-storage/async-storage": "^2.1.0",
-    "expo": "~53.0.0",
-    "expo-constants": "~17.1.0",
-    "expo-file-system": "~18.1.0",
-    "expo-linking": "~7.1.0",
-    "expo-network": "~7.1.0",
-    "expo-router": "~5.1.0",
-    "expo-status-bar": "~2.2.0",
-    "react": "18.3.1",
-    "react-dom": "18.3.1",
-    "react-native": "0.79.2",
-    "react-native-safe-area-context": "^5.4.0",
-    "react-native-screens": "~4.11.1",
-    "react-native-webview": "^13.13.0"
-  }
-}
-```
+## Nouveautés de cette version
 
-## 🚀 Démarrage rapide
+### Recherche façon compagnie aérienne
+- Champs « De » / « Para » avec liste déroulante : au focus, la liste des villes desservies s'affiche ; en tapant les premières lettres, les villes sont filtrées (insensible aux accents, ex. `sao lu` → São Luís), les villes avec départs apparaissent en premier, navigation clavier ↑ ↓ Entrée Échap, bouton ⇄ pour inverser.
+- API `GET /api/cidades/?q=` : classement préfixe exact → début de mot → contient ; `q` vide = villes desservies.
+- Résultats avec heure de départ/arrivée, durée, nombre d'arrêts, prix du tronçon.
 
-1. **Installer les dépendances** :
-   ```bash
-   cd expo-app
-   npm install
-   ```
+### Arrêts intermédiaires saisis par le chauffeur
+- Page « Publicar viagem » : ville de départ, liste d'arrêts (ville, point de rendez-vous, minutes après le départ, prix depuis l'origine), destination. Ajout, suppression et réordonnancement ↑ ↓, heure estimée calculée en direct.
+- Le passager peut chercher et réserver **n'importe quel tronçon** (ex. Miranda do Norte → Santa Inês) ; prix du tronçon = prix(arrivée) − prix(montée).
+- Les places sont comptées sur tout le trajet (jamais de surréservation). Optimisation possible plus tard : compter les places par tronçon.
+- Feuille de route du chauffeur : itinéraire avec nombre de montées/descentes à chaque arrêt.
+- Migration `0014_departure_stops_and_segments`.
 
-2. **Builder l'app web** (depuis la racine du projet React) :
-   ```bash
-   npm run build
-   ```
+### Connexion et comptes (corrections)
+- Les modèles `login.html`, inscription, mot de passe oublié étaient **vides** dans l'archive : refaits.
+- Connexion par nom d'utilisateur ou e-mail ; message d'erreur en portugais.
+- Correction d'une fuite d'information : quand la limitation de tentatives était active, la page révélait si le mot de passe était correct.
+- Limitation des e-mails « mot de passe oublié » (anti-spam), lien valable 3 h.
+- Retour automatique à la page demandée après connexion (`?next=`), déconnexion en POST uniquement.
+- Inscription : choix Passager / Chauffeur en cartes, e-mail unique normalisé en minuscules.
 
-3. **Copier le build dans assets/webapp/** :
-   ```bash
-   cp -r dist/* expo-app/assets/webapp/
-   ```
+### Autres réparations
+- `ops/services/adjustments.py` était vide alors qu'il est importé par chaque réservation → réécrit (ajustement de poids des colis).
+- Commandes `tick`, `seed_demo`, `import_cities` et le fichier des villes IBGE étaient vides → réécrits / restaurés.
+- Tous les gabarits de pages (≈ 35) étaient vides → refaits avec un nouveau design (charte VanGo : bleu marine, vert, jaune), responsive mobile, compatible avec la CSP stricte (aucun style ni script en ligne).
 
-4. **Lancer Expo** :
-   ```bash
-   npx expo start
-   ```
+## Production
+`DEBUG=0` exige `SECRET_KEY`, `DATABASE_URL` PostgreSQL, Mercado Pago et Twilio (voir `.env.example`). Image Docker fournie (`Dockerfile`).
 
-5. **Tester sur appareil** :
-   - Scanner le QR code avec Expo Go (iOS/Android)
-   - Ou appuyer sur `a` pour Android emulator, `i` pour iOS simulator
+## Version 3 — tarifs, embarquement rapide, arrêt sur la route
 
-## 📱 Structure du projet
-
-```
-expo-app/
-├── app/
-│   ├── _layout.tsx      # Layout racine (navigation)
-│   └── index.tsx        # Écran principal avec WebView
-├── assets/
-│   ├── webapp/          # Build Vite de l'app React (à copier après build)
-│   ├── icon.png         # Icône de l'app
-│   └── splash-icon.png  # Écran de chargement
-├── app.json             # Configuration Expo
-├── package.json         # Dépendances
-└── tsconfig.json        # Configuration TypeScript
-```
-
-## 🔧 Configuration de l'API Django
-
-L'URL de base de l'API est définie dans `app/index.tsx` :
-
-```typescript
-const API_BASE_URL = 'http://localhost:8000/api'
-```
-
-Pour la production, modifiez cette constante ou utilisez une variable d'environnement.
-
-## 🎥 LiveKit - Permissions requises
-
-### iOS (app.json)
-```json
-"ios": {
-  "infoPlist": {
-    "NSCameraUsageDescription": "Cette application a besoin d'accéder à la caméra pour les cours en visioconférence.",
-    "NSMicrophoneUsageDescription": "Cette application a besoin d'accéder au microphone pour les cours en visioconférence."
-  }
-}
-```
-
-### Android (app.json)
-```json
-"android": {
-  "permissions": [
-    "CAMERA",
-    "RECORD_AUDIO",
-    "MODIFY_AUDIO_SETTINGS"
-  ]
-}
-```
-
-## 🔄 Workflow de mise à jour
-
-Quand le frontend web évolue :
-
-1. **Builder la nouvelle version** :
-   ```bash
-   cd /workspace  # Racine du projet React
-   npm run build
-   ```
-
-2. **Copier dans assets/webapp/** :
-   ```bash
-   rm -rf expo-app/assets/webapp/*
-   cp -r dist/* expo-app/assets/webapp/
-   ```
-
-3. **Rebuild/reload l'app Expo** :
-   - En développement : secouer l'appareil → "Reload"
-   - En production : créer un nouveau build EAS
-
-## ⚠️ Points de vigilance
-
-### LiveKit/WebRTC dans WebView
-
-1. **Permissions** : Vérifiez que les permissions caméra/micro sont accordées dans les paramètres de l'appareil.
-
-2. **Contexte sécurisé** : Le chargement local (`file://`) peut être considéré comme non sécurisé par certains navigateurs embarqués. Si `getUserMedia` échoue :
-   - Solution actuelle : `mediaCapturePermissionGrantType="grant"` sur Android
-   - Alternative : Utiliser un mini-serveur HTTP local (plus complexe)
-
-3. **Écran noir** : Si la connexion LiveKit réussit mais que la vidéo reste noire :
-   - Vérifier les permissions OS (Paramètres → App → Permissions)
-   - Vérifier que `mediaCapturePermissionGrantType` est bien positionné
-   - Tester avec `allowsInlineMediaPlayback={true}` et `mediaPlaybackRequiresUserAction={false}`
-
-4. **WebSocket (wss://)** : Les connexions WebSocket sécurisées sont autorisées via `onShouldStartLoadWithRequest`.
-
-### Cache offline
-
-- Les réponses GET de l'API sont cachées dans `localStorage` pendant 24h
-- En cas d'échec réseau, les données cachées sont servies automatiquement
-- Le cache est géré par injection JavaScript dans la WebView
-
-### Navigation verrouillée
-
-Seules ces URLs sont autorisées :
-- Fichiers locaux (`file://`, `http://localhost`)
-- API Django (hostname configuré)
-- LiveKit (`wss://*.livekit.cloud`)
-
-Tout autre lien est bloqué (pas de navigation vers Google, YouTube, etc.).
-
-### Bouton retour Android
-
-Le bouton retour physique navigue dans l'historique de la WebView. Si aucun historique, il ne se passe rien (l'app ne se ferme pas).
-
-## 🛠️ Build de production
-
-Pour créer un build standalone :
-
-1. **Installer EAS CLI** :
-   ```bash
-   npm install -g eas-cli
-   eas login
-   ```
-
-2. **Configurer EAS** :
-   ```bash
-   eas build:configure
-   ```
-
-3. **Build Android** :
-   ```bash
-   eas build --platform android
-   ```
-
-4. **Build iOS** (nécessite compte Apple Developer) :
-   ```bash
-   eas build --platform ios
-   ```
-
-## 📝 Notes techniques
-
-- **Vite config** : `base: './'` pour chemins relatifs (chargement local)
-- **BrowserRouter** : Fonctionne car la WebView charge un fichier local unique
-- **Safe areas** : Gérées via `react-native-safe-area-context` autour de la WebView
-- **Zoom** : Désactivé avec `scalesPageToFit` (Android) et `bounces={false}` (iOS)
+- **Embarque rápido** (feuille de route du chauffeur) : montée, descente, nombre de personnes, paiement (espèces / Pix au chauffeur / à encaisser). Les places sont déduites immédiatement. Pour l'argent reçu directement, la commission VanGo est automatiquement retenue sur le prochain virement.
+- **Prix minimum par tronçon** et **tableau des prix** (page « Preços por trecho ») : prix automatique = différence des prix « depuis l'origine », relevé au minimum, plafonné au prix de la ligne ; le chauffeur peut remplacer n'importe quelle case, et appliquer aux départs futurs identiques.
+- **Ponto na estrada** : le passager choisit « Na estrada entre X e Y », envoie son GPS tout de suite ou plus tard (bouton GPS ou coordonnées collées depuis Google Maps / WhatsApp). Il paie depuis l'arrêt précédent.
+- **Vérification GPS** (`ops/services/geo.py`) : coordonnées des 217 communes du Maranhão chargées (migration 0016). Le point doit se projeter entre les deux arrêts et rester dans un couloir de max(6 km, 30 % de la longueur du tronçon). Si le point est sur un autre tronçon, l'application l'indique. Heure de passage estimée par interpolation. Autres États : saisir lat/lng des villes dans l'admin.
