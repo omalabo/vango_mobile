@@ -1,13 +1,13 @@
 {
-  "name": "sabil-mobile",
-  "slug": "sabil-mobile-app",
+  "name": "vango-mobile",
+  "slug": "vango-mobile-app",
   "version": "1.0.0",
   "main": "expo-router/entry",
   "orientation": "portrait",
   "icon": "./assets/icon.png",
   "userInterfaceStyle": "light",
   "newArchEnabled": true,
-  "scheme": "sabil-al-ilm",
+  "scheme": "vango-al-ilm",
   "assetBundlePatterns": [
     "assets/webapp/**/*"
   ],
@@ -18,7 +18,7 @@
   },
   "ios": {
     "supportsTablet": true,
-    "bundleIdentifier": "com.sabilalilm.app",
+    "bundleIdentifier": "com.vango.app",
     "infoPlist": {
       "NSCameraUsageDescription": "Cette application a besoin d'accéder à la caméra pour les cours en visioconférence.",
       "NSMicrophoneUsageDescription": "Cette application a besoin d'accéder au microphone pour les cours en visioconférence.",
@@ -30,7 +30,7 @@
       "foregroundImage": "./assets/adaptive-icon.png",
       "backgroundColor": "#7C3AED"
     },
-    "package": "com.sabilalilm.app",
+    "package": "com.vango.app",
     "googleServicesFile": "./google-services.json",
     "permissions": [
       "CAMERA",
