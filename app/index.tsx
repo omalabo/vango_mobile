@@ -1,424 +1,182 @@
-import React, { useState, useEffect, useRef } from 'react'
-import {
-  StyleSheet,
-  View,
-  StatusBar,
-  Platform,
-  BackHandler,
-  ActivityIndicator,
-  Text,
-  AppState,
-  Alert
-} from 'react-native'
-import { WebView } from 'react-native-webview'
-import * as FileSystem from 'expo-file-system'
-import * as Network from 'expo-network'
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Asset } from 'expo-asset'
+import * as FileSystem from 'expo-file-system'
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
+import * as Network from 'expo-network'
 import * as Notifications from 'expo-notifications'
 import * as Sharing from 'expo-sharing'
-import * as MediaLibrary from 'expo-media-library'
-import Constants from 'expo-constants'
-// 🆕 AJOUT CRUCIAL : Empêche Android de couper le micro/vidéo en arrière-plan
-import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
-import { Linking } from 'react-native'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ActivityIndicator, Alert, BackHandler, Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native'
+import { StatusBar } from 'expo-status-bar'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { WebView, type WebViewMessageEvent } from 'react-native-webview'
+
+/** Adresse de ton Django, sans "/" à la fin. À changer dans le fichier .env. */
+const SITE_URL = (process.env.EXPO_PUBLIC_SITE_URL ?? '').replace(/\/+$/, '')
+const MAP_URL = 'https://www.openstreetmap.org/export/embed.html'
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
-    shouldShowAlert: true,
-    shouldPlaySound: true,
-    shouldSetBadge: true,
-    shouldShowBanner: true,
-    shouldShowList: true,
+    shouldShowAlert: true, shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false,
   }),
 })
 
-const API_BASE_URL = 'https://api.sabil-al-ilm.org/api'
-const LIVEKIT_DOMAIN = 'live.sabil-al-ilm.org'
-const RELOAD_AFTER_BACKGROUND_MS = 5 * 60 * 1000
-const isExpoGo = Constants.appOwnership === 'expo'
+/** Demande l'autorisation et renvoie le jeton Expo de ce téléphone. */
+async function getPushToken() {
+  if (Platform.OS === 'android') {
+    await Notifications.setNotificationChannelAsync('default', {
+      name: 'Avisos', importance: Notifications.AndroidImportance.HIGH, lightColor: '#009739',
+    })
+  }
+  let { status } = await Notifications.getPermissionsAsync()
+  if (status !== 'granted') status = (await Notifications.requestPermissionsAsync()).status
+  return status === 'granted' ? (await Notifications.getExpoPushTokenAsync()).data : null
+}
 
 export default function Index() {
   const insets = useSafeAreaInsets()
-  const webViewRef = useRef<WebView>(null)
-  const [isOnline, setIsOnline] = useState(true)
-  const [htmlContent, setHtmlContent] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const navigationHistory = useRef<string[]>([])
-  const currentIndex = useRef(-1)
+  const webView = useRef<WebView>(null)
+  const [html, setHtml] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const [online, setOnline] = useState(true)
+  const [session, setSession] = useState(0) // changer cette clé recrée la WebView
+  const canGoBack = useRef(false)
+  const ready = useRef(false)
+  const token = useRef<string | null>(null)
+  const pendingUrl = useRef<string | null>(null)
 
-  const expoPushTokenRef = useRef<string | null>(null)
-  const webviewReadyRef = useRef(false)
-  const tokenSentRef = useRef(false)
-  
-  // 🆕 États pour protéger le partage d'écran
-  const isSharingRef = useRef(false)
-  const backgroundedAt = useRef<number | null>(null)
-  const shareNotifId = useRef<string | null>(null)
+  const send = useCallback((message: object) => {
+    webView.current?.injectJavaScript(`window.postMessage(${JSON.stringify(JSON.stringify(message))}, '*'); true;`)
+  }, [])
 
-  const sendToWeb = (obj: object) => {
-    webViewRef.current?.injectJavaScript(
-      `window.postMessage(${JSON.stringify(JSON.stringify(obj))}, '*'); true;`
-    )
-  }
+  /** Envoie ce qui attendait que React soit chargé. */
+  const flush = useCallback(() => {
+    if (!ready.current) return
+    if (token.current) send({ type: 'PUSH_TOKEN', token: token.current })
+    if (pendingUrl.current) send({ type: 'NAVIGATE', url: pendingUrl.current })
+    pendingUrl.current = null
+  }, [send])
 
-  const trySendTokenToWeb = () => {
-    if (tokenSentRef.current) return
-    if (!expoPushTokenRef.current || !webviewReadyRef.current) return
-    webViewRef.current?.injectJavaScript(`
-      window.postMessage(JSON.stringify({ type: 'EXPO_TOKEN', token: '${expoPushTokenRef.current}' }), '*');
-      true;
-    `)
-    tokenSentRef.current = true
-  }
+  const load = useCallback(async () => {
+    setError('')
+    try {
+      if (!SITE_URL) throw new Error('EXPO_PUBLIC_SITE_URL ausente no arquivo .env')
+      const asset = await Asset.fromModule(require('../assets/webapp/index.html')).downloadAsync()
+      setHtml(await FileSystem.readAsStringAsync(asset.localUri!))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Erro desconhecido')
+    }
+  }, [])
+  useEffect(() => { load() }, [load])
 
   useEffect(() => {
-    const checkNetwork = async () => {
-      try {
-        const networkState = await Network.getNetworkStateAsync()
-        setIsOnline(networkState.isConnected ?? false)
-      } catch (err) {
-        setIsOnline(false)
-      }
+    Network.getNetworkStateAsync().then((s) => setOnline(s.isConnected !== false)).catch(() => {})
+    const subscription = Network.addNetworkStateListener((s) => setOnline(s.isConnected !== false))
+    return () => subscription.remove()
+  }, [])
+
+  // Notifications : jeton du téléphone, et ouverture de la bonne page quand on touche un aviso.
+  useEffect(() => {
+    getPushToken().then((value) => { token.current = value; flush() }).catch((e) => console.warn('Push indisponível:', e))
+    const open = (response: Notifications.NotificationResponse | null) => {
+      const url = response?.notification.request.content.data?.url
+      if (typeof url !== 'string' || !url.startsWith('/')) return
+      pendingUrl.current = url
+      flush()
     }
-    checkNetwork()
-    const subscription = Network.addNetworkStateListener((state) => {
-      setIsOnline(state.isConnected ?? false)
+    Notifications.getLastNotificationResponseAsync().then(open).catch(() => {}) // application fermée
+    const subscription = Notifications.addNotificationResponseReceivedListener(open)
+    return () => subscription.remove()
+  }, [flush])
+
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (!canGoBack.current) return false // première page : on quitte l'application
+      webView.current?.injectJavaScript('window.history.back(); true;')
+      return true
     })
     return () => subscription.remove()
   }, [])
 
-  // 🛡️ GESTION APP STATE BLINDÉE : Ne recharge JAMAIS la WebView pendant un partage
-  useEffect(() => {
-    const subscription = AppState.addEventListener('change', (nextAppState) => {
-      if (nextAppState === 'background') {
-        backgroundedAt.current = Date.now()
-      }
-      if (nextAppState === 'active') {
-        const away = backgroundedAt.current ? Date.now() - backgroundedAt.current : 0
-        backgroundedAt.current = null
-        
-        // 🚨 NE RECHARGE QUE SI on ne partage pas ET qu'on est parti longtemps
-        if (!isSharingRef.current && away > RELOAD_AFTER_BACKGROUND_MS) {
-          webViewRef.current?.reload()
-        }
-      }
-    })
-    return () => subscription.remove()
-  }, [])
-
-  useEffect(() => {
-    const loadLocalWebApp = async () => {
-      try {
-        const asset = Asset.fromModule(require('../assets/webapp/index.html'))
-        if (!asset.localUri) {
-          await asset.downloadAsync()
-        }
-        if (!asset.localUri) {
-          throw new Error('Impossible de récupérer le chemin local du fichier HTML')
-        }
-        const htmlString = await FileSystem.readAsStringAsync(asset.localUri)
-        setHtmlContent(htmlString)
-      } catch (err) {
-        console.error('Erreur chargement HTML local:', err)
-        setError("Impossible de charger l'application. Vérifiez que le fichier index.html est bien dans assets/webapp/")
-      }
-    }
-    loadLocalWebApp()
-  }, [])
-
-  useEffect(() => {
-    registerForPushNotificationsAsync()
-    const subscription = Notifications.addNotificationResponseReceivedListener(response => {
-      const data = response.notification.request.content.data
-      if (data && data.url) {
-        webViewRef.current?.injectJavaScript(`window.postMessage(JSON.stringify({ type: 'NAVIGATE', url: '${data.url}' }), '*'); true;`)
-      }
-    })
-    return () => subscription.remove()
-  }, [])
-
-  useEffect(() => {
-    if (Platform.OS === 'android') {
-      Notifications.setNotificationChannelAsync('default', {
-        name: 'default',
-        importance: Notifications.AndroidImportance.MAX,
-        vibrationPattern: [0, 250, 250, 250],
-        lightColor: '#c0afdf',
-      })
-    }
-  }, [])
-
-  const registerForPushNotificationsAsync = async () => {
-    try {
-      const { status: existingStatus } = await Notifications.getPermissionsAsync()
-      let finalStatus = existingStatus
-      if (existingStatus !== 'granted') {
-        const { status } = await Notifications.requestPermissionsAsync()
-        finalStatus = status
-      }
-      if (finalStatus !== 'granted') return
-
-      const tokenData = await Notifications.getExpoPushTokenAsync()
-      expoPushTokenRef.current = tokenData.data
-      trySendTokenToWeb()
-    } catch (error) {
-      console.error('Erreur configuration notifications:', error)
+  const openOutside = (url: string) => {
+    if (/^(https?|tel|mailto|sms|whatsapp):/i.test(url)) {
+      Linking.openURL(url).catch(() => Alert.alert('Não foi possível abrir', 'Nenhum aplicativo compatível neste celular.'))
     }
   }
 
-  useEffect(() => {
-    if (Platform.OS !== 'android') return
-    const handleBackPress = () => {
-      if (webViewRef.current && navigationHistory.current.length > 1) {
-        webViewRef.current.goBack()
-        return true
-      }
-      return false
-    }
-    const sub = BackHandler.addEventListener('hardwareBackPress', handleBackPress)
-    return () => sub.remove()
-  }, [])
-
-  /* const shouldStartLoadWithRequest = (navState: { url: string }): boolean => {
-    const url = navState.url
-    if (url.startsWith('file://') || url.startsWith('http://localhost')) return true
-    try {
-      const apiHostname = new URL(API_BASE_URL).hostname
-      if (url.includes(apiHostname)) return true
-    } catch {}
-    if (url.startsWith('wss://') && url.includes(LIVEKIT_DOMAIN)) return true
-    return false
-  } */
-
-  const shouldStartLoadWithRequest = (navState: { url: string; isTopFrame?: boolean }): boolean => {
-  const url = navState.url
-
-    // 📧 E-mail, téléphone, SMS, WhatsApp → ouvre l'application du téléphone
-    if (/^(mailto:|tel:|sms:|whatsapp:)/i.test(url)) {
-      Linking.openURL(url).catch(() => {
-        Alert.alert('Impossible d\'ouvrir', 'Aucune application compatible n\'a été trouvée sur ce téléphone.')
-      })
-      return false // la WebView ne tente pas de charger ce lien elle-même
-    }
-
-    if (url.startsWith('file://') || url.startsWith('http://localhost')) return true
-    try {
-      const apiHostname = new URL(API_BASE_URL).hostname
-      if (url.includes(apiHostname)) return true
-    } catch {}
-    if (url.startsWith('wss://') && url.includes(LIVEKIT_DOMAIN)) return true
+  /** La WebView ne garde que VanGo. Mercado Pago, cartes, téléphone... s'ouvrent dans leur application. */
+  const shouldLoad = ({ url, isTopFrame }: { url: string; isTopFrame?: boolean }) => {
+    if (isTopFrame === false || /^(about|blob|data):/i.test(url) || url.startsWith(MAP_URL)) return true
+    if (url === SITE_URL || url === `${SITE_URL}/`) return true
+    if (url.startsWith(`${SITE_URL}/`)) {
+      const path = url.slice(SITE_URL.length)
+      if (path.startsWith('/admin/')) openOutside(url)
+      else send({ type: 'NAVIGATE', url: path })
+    } else openOutside(url)
     return false
   }
 
-
-  const onNavigationStateChange = (navState: any) => {
-    const { url } = navState
-    if (navState.loading) {
-      navigationHistory.current = navigationHistory.current.slice(0, currentIndex.current + 1)
-      navigationHistory.current.push(url)
-      currentIndex.current = navigationHistory.current.length - 1
-    }
-  }
-
-  const injectedJavaScript = `(function() { const originalFetch = window.fetch; window.fetch = function(...args) { const url = args[0]; const options = args[1] || {}; const method = (options.method || 'GET').toUpperCase(); if (method === 'GET') { return originalFetch.apply(this, args) .then(response => { if (response.ok) { response.clone().json().then(data => { try { localStorage.setItem('cache:' + url, JSON.stringify({ data, timestamp: Date.now() })); } catch (e) {} }).catch(() => {}); } return response; }) .catch(error => { try { const cached = localStorage.getItem('cache:' + url); if (cached) { const { data, timestamp } = JSON.parse(cached); if (Date.now() - timestamp < 24 * 60 * 60 * 1000) { return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } }); } } } catch (e) {} throw error; }); } return originalFetch.apply(this, args); }; window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'loaded' })); })(); true;`
-
-  // 🆕 Fin du partage : réinitialise l'état, retire la notification, prévient le web
-  const stopShareUI = async () => {
-    isSharingRef.current = false
-    if (shareNotifId.current) {
-      await Notifications.dismissNotificationAsync(shareNotifId.current).catch(() => {})
-      shareNotifId.current = null
-    }
-    // 🛡️ Libère le verrou de maintien d'éveil
-    await deactivateKeepAwake().catch(() => {})
-    sendToWeb({ type: 'SCREEN_SHARE_STOPPED' })
-  }
-
-  // 🛡️ GESTION DU PARTAGE D'ÉCRAN AVEC KEEP-AWAKE (Import dynamique)
-  const handleScreenShareRequest = async (data: any) => {
-    if (isExpoGo) {
-      Alert.alert(
-        'Mode Développement Requis',
-        'Le partage d\'écran natif ne fonctionne pas dans Expo Go.\n\n' +
-        'Pour tester cette fonctionnalité, tu dois créer un Development Build :\n' +
-        'npx expo run:android  (ou eas build)'
-      )
-      sendToWeb({ type: 'SCREEN_SHARE_RESULT', success: false })
-      return
-    }
-
+  const onMessage = async ({ nativeEvent }: WebViewMessageEvent) => {
     try {
-      console.log('📦 [Index] Chargement dynamique du module natif...')
-      const { startNativeScreenShare, stopNativeScreenShare } = await import('./ScreenShareManager')
-      
-      if (data.type === 'START_SCREEN_SHARE') {
-        console.log('🚀 [Index] Lancement de startNativeScreenShare...')
-        
-        // 🛡️ 1. Active le maintien d'éveil AVANT de lancer le partage (empêche la coupure micro)
-        await activateKeepAwakeAsync()
-        isSharingRef.current = true
-
-        const success = await startNativeScreenShare(
-          data.roomName,
-          data.token,
-          data.serverUrl,
-          () => { stopShareUI() },
-          !!data.micEnabled,
-        )
-
-        if (success) {
-          try {
-            shareNotifId.current = await Notifications.scheduleNotificationAsync({
-              content: {
-                title: "Partage d'écran en cours",
-                body: 'Touchez pour revenir à Sabil',
-                sticky: true,
-              },
-              trigger: { channelId: 'default' },
-            })
-          } catch (notifErr) {
-            console.warn('Notification de partage impossible:', notifErr)
-          }
-        } else {
-          isSharingRef.current = false
-          await deactivateKeepAwake().catch(() => {})
-        }
-        sendToWeb({ type: 'SCREEN_SHARE_RESULT', success })
-      } 
-      else if (data.type === 'STOP_SCREEN_SHARE') {
-        console.log('🛑 [Index] Arrêt du partage...')
-        await stopNativeScreenShare()
-        await stopShareUI()
+      const message = JSON.parse(nativeEvent.data)
+      if (message.type === 'READY') {
+        ready.current = true
+        flush()
+      } else if (message.type === 'KEEP_AWAKE') {
+        if (message.enabled) await activateKeepAwakeAsync('gps')
+        else await deactivateKeepAwake('gps')
+      } else if (message.type === 'DOWNLOAD_FILE') {
+        const name = String(message.filename).replace(/[^\p{L}\p{N}._-]+/gu, '-')
+        const uri = FileSystem.cacheDirectory + name
+        await FileSystem.writeAsStringAsync(uri, message.base64, { encoding: FileSystem.EncodingType.Base64 })
+        await Sharing.shareAsync(uri, { mimeType: message.mimeType })
       }
-    } catch (err: any) {
-      console.error('💥 [Index] ERREUR FATALE PARTAGE:', err)
-      isSharingRef.current = false
-      await deactivateKeepAwake().catch(() => {})
-      Alert.alert(
-        'Échec du partage',
-        `Une erreur native s'est produite :\n${err.message || 'Erreur inconnue'}\n\nVérifie que tu as bien les permissions dans app.json.`
-      )
-      sendToWeb({ type: 'SCREEN_SHARE_RESULT', success: false })
+    } catch (e) {
+      console.warn('Mensagem da WebView:', e)
+      Alert.alert('Não foi possível concluir', 'Tente novamente.')
     }
+  }
+
+  /** Android peut fermer la WebView quand il manque de mémoire. */
+  const restart = () => {
+    ready.current = false
+    canGoBack.current = false
+    setSession((n) => n + 1)
   }
 
   return (
-    <View style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-      <StatusBar barStyle="light-content" backgroundColor="#7C3AED" />
-
-      {!isOnline && (
-        <View style={styles.offlineBanner}>
-          <Text style={styles.offlineText}>⚠️ Mode hors ligne - Certaines fonctionnalités sont limitées</Text>
-        </View>
-      )}
-
+    <View style={[styles.screen, { paddingTop: insets.top, paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]}>
+      <StatusBar style="dark" />
+      {!online && <Text style={styles.offline}>Sem conexão com a internet</Text>}
       {error ? (
-        <View style={styles.errorContainer}>
-          <Text style={styles.errorTitle}>Erreur de chargement</Text>
-          <Text style={styles.errorMessage}>{error}</Text>
+        <View style={styles.center}>
+          <Text style={styles.title}>Não foi possível abrir o VanGo</Text>
+          <Text style={styles.text}>{error}</Text>
+          <Pressable style={styles.button} onPress={load}><Text style={styles.buttonText}>Tentar novamente</Text></Pressable>
         </View>
-      ) : !htmlContent ? (
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color="#fff" />
-          <Text style={styles.loadingText}>Chargement de l'application...</Text>
-        </View>
+      ) : !html ? (
+        <View style={styles.center}><ActivityIndicator size="large" color="#009739" /></View>
       ) : (
         <WebView
-          ref={webViewRef}
-          source={{ html: htmlContent, baseUrl: 'file://' }}
-          style={styles.webview}
-          mediaCapturePermissionGrantType="grant"
-          
-          // 🛡️ Autorisation explicite du partage d'écran (MediaProjection)
-          // @ts-ignore - onPermissionRequest existe sur Android natif
-          onPermissionRequest={(request) => {
-            console.log('🔐 WebView demande permission:', request.nativeEvent.resources)
-            // @ts-ignore - grantPermissions existe sur Android natif
-            ;(webViewRef.current as any)?.grantPermissions(
-              request.nativeEvent.resources,
-              true
-            )
-          }}
-
-          allowsInlineMediaPlayback={true}
-          mediaPlaybackRequiresUserAction={false}
-          javaScriptEnabled={true}
-          domStorageEnabled={true}
-          thirdPartyCookiesEnabled={true}
-          injectedJavaScript={injectedJavaScript}
-          onShouldStartLoadWithRequest={shouldStartLoadWithRequest}
-          onNavigationStateChange={onNavigationStateChange}
-          scalesPageToFit={Platform.OS === 'android'}
-          bounces={false}
-          showsHorizontalScrollIndicator={false}
-          showsVerticalScrollIndicator={false}
-          cacheEnabled={true}
-          startInLoadingState={true}
-          allowFileAccess={true}
-          allowUniversalAccessFromFileURLs={true}
-          allowFileAccessFromFileURLs={true}
+          key={session}
+          ref={webView}
+          style={styles.web}
+          // baseUrl : la page se comporte comme si elle venait du site (GPS, caméra, API et session fonctionnent).
+          source={{ html, baseUrl: `${SITE_URL}/` }}
           originWhitelist={['*']}
-          renderLoading={() => (
-            <View style={styles.loadingContainer}>
-              <ActivityIndicator size="large" color="#fff" />
-            </View>
-          )}
-          
-          // 🛡️ INTERCEPTION DES MESSAGES DE LA WEBVIEW
-          onMessage={async (event) => {
-            try {
-              const data = JSON.parse(event.nativeEvent.data)
-              
-              if (data.type === 'SET_NATIVE_MIC') {
-                const { setNativeMic } = await import('./ScreenShareManager')
-                await setNativeMic(!!data.enabled)
-                return
-              }
-              // 1. PARTAGE D'ÉCRAN NATIF
-              if (data.type === 'START_SCREEN_SHARE' || data.type === 'STOP_SCREEN_SHARE') {
-                await handleScreenShareRequest(data)
-                return
-              }
-              
-              // 2. TÉLÉCHARGEMENTS
-              if (data.type === 'DOWNLOAD_FILE') {
-                const { base64, filename, mimeType } = data
-                const fileUri = FileSystem.documentDirectory + filename
-                await FileSystem.writeAsStringAsync(fileUri, base64, {
-                  encoding: FileSystem.EncodingType.Base64,
-                })
-                if (await Sharing.isAvailableAsync()) {
-                  await Sharing.shareAsync(fileUri, { mimeType })
-                } else {
-                  const { status } = await MediaLibrary.requestPermissionsAsync()
-                  if (status === 'granted') {
-                    await MediaLibrary.saveToLibraryAsync(fileUri)
-                  }
-                }
-                return
-              }
-              
-              // 3. SIGNAL DE CHARGEMENT TERMINÉ
-              if (data.type === 'loaded') {
-                webviewReadyRef.current = true
-                trySendTokenToWeb()
-              }
-            } catch (err) {
-              console.error('Erreur parsing message WebView:', err)
-            }
-          }}
-          
-          onError={(syntheticEvent) => {
-            const { nativeEvent } = syntheticEvent
-            setError(`Erreur WebView: ${nativeEvent.description || 'inconnue'}`)
-          }}
-          mixedContentMode="compatibility"
-          onRenderProcessGone={() => {
-            webViewRef.current?.reload()
-          }}
-
-          
+          onShouldStartLoadWithRequest={shouldLoad}
+          setSupportMultipleWindows={false}
+          onNavigationStateChange={(state) => { canGoBack.current = state.canGoBack }}
+          onMessage={onMessage}
+          domStorageEnabled
+          geolocationEnabled
+          mediaCapturePermissionGrantType="grant"
+          allowsInlineMediaPlayback
+          mediaPlaybackRequiresUserAction={false}
+          bounces={false}
+          overScrollMode="never"
+          webviewDebuggingEnabled={__DEV__}
+          onRenderProcessGone={restart}
+          onContentProcessDidTerminate={restart}
         />
       )}
     </View>
@@ -426,17 +184,12 @@ export default function Index() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#7C3AED' },
-  webview: { flex: 1, backgroundColor: '#fff' },
-  offlineBanner: {
-    position: 'absolute', top: 0, left: 0, right: 0,
-    backgroundColor: 'rgba(245, 158, 11, 0.95)',
-    paddingHorizontal: 16, paddingVertical: 8, zIndex: 1000,
-  },
-  offlineText: { color: '#fff', fontSize: 12, textAlign: 'center', fontWeight: '500' },
-  loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#7C3AED' },
-  loadingText: { color: '#fff', marginTop: 16, fontSize: 16 },
-  errorContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#fee', padding: 24 },
-  errorTitle: { fontSize: 18, fontWeight: 'bold', color: '#c00', marginBottom: 8 },
-  errorMessage: { fontSize: 14, color: '#666', textAlign: 'center' },
+  screen: { flex: 1, backgroundColor: '#fff' },
+  web: { flex: 1, backgroundColor: '#f5f7fb' },
+  offline: { backgroundColor: '#fff4d6', color: '#5e4200', textAlign: 'center', paddingVertical: 8, fontSize: 13, fontWeight: '600' },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 12 },
+  title: { fontSize: 18, fontWeight: '700', color: '#0d1b3d', textAlign: 'center' },
+  text: { fontSize: 14, color: '#6b7590', textAlign: 'center' },
+  button: { backgroundColor: '#009739', borderRadius: 8, paddingHorizontal: 20, paddingVertical: 12 },
+  buttonText: { color: '#fff', fontWeight: '700' },
 })
